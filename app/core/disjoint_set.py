@@ -8,7 +8,7 @@ class DisjointSet:
 
     def find(self, vertex: int) -> int:
         if self._parent[vertex] != vertex:
-            self._parent[vertex] = self.find(self._parent[vertex]) # сжатие путей
+            self._parent[vertex] = self.find(self._parent[vertex])  # сжатие путей, рекурсия, поиск корня
 
         return self._parent[vertex]
 

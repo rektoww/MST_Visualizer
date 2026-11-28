@@ -45,7 +45,7 @@ def window(qt_app, monkeypatch, tmp_path):
 def add_edge(window, weight=1.23456789):
     window.add_vertex_at(QPointF(100, 100.04))
     window.add_vertex_at(QPointF(220, 100))
-    window.graph.add_edge(1, 2, weight)
+    window.document.add_edge(1, 2, weight)
     window.rebuild_scene()
 
 
@@ -55,7 +55,7 @@ def test_create_save_open_at_canvas_edge(window, monkeypatch, position):
     window.add_vertex_at(point)
     assert window.graph_scene.can_place_vertex(point, 1)
     assert window.save_current_graph()
-    path = window.current_file_path
+    path = window.document.file_path
     monkeypatch.setattr(ui.QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
     monkeypatch.setattr(window, "confirm_action", lambda *args: True)
 
@@ -63,18 +63,18 @@ def test_create_save_open_at_canvas_edge(window, monkeypatch, position):
 
     assert window.graph_scene.vertex_position(1) == point
     assert not window.warnings
-    assert not window.has_unsaved_changes()
+    assert not window.document.dirty
 
 
 def test_canvas_rejects_outside_and_keeps_legacy_coordinates(window, monkeypatch, tmp_path):
     window.add_vertex_at(QPointF(-0.1, 100))
     window.add_vertex_at(QPointF(100, 900.1))
-    assert not window.graph.vertices
+    assert not window.document.graph.vertices
     path = tmp_path / "legacy.json"
     path.write_text('{"version":1,"vertices":[{"id":9,"x":5,"y":5}],"edges":[]}', encoding="utf-8")
     monkeypatch.setattr(ui.QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
     window.load_graph_from_file()
-    assert window.graph_positions() == {9: (5, 5)}
+    assert window.document.positions == {9: (5, 5)}
 
 
 def test_canvas_drag_uses_same_bounds_and_undo(window):
@@ -86,34 +86,34 @@ def test_canvas_drag_uses_same_bounds_and_undo(window):
     QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=start)
     QTest.mouseMove(viewport, end)
     QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=end)
-    assert window.graph_positions() == {1: (5, 5)}
+    assert window.document.positions == {1: (5, 5)}
     window.undo()
-    assert window.graph_positions() == {1: (60, 60)}
+    assert window.document.positions == {1: (60, 60)}
 
 
 def test_table_preserves_exact_values_through_undo_and_storage(window, monkeypatch):
     add_edge(window)
     assert window.save_current_graph()
-    path = window.current_file_path
+    path = window.document.file_path
 
     window.tableVertices.item(0, 1).setText("110.0123")
-    assert window.graph_positions()[1] == (110.0123, 100.04)
+    assert window.document.positions[1] == (110.0123, 100.04)
     window.tableEdges.item(0, 2).setText("0.123456789123")
-    assert window.graph.edges[0].weight == 0.123456789123
-    assert window.has_unsaved_changes()
+    assert window.document.graph.edges[0].weight == 0.123456789123
+    assert window.document.dirty
 
     window.undo()
-    assert window.graph.edges[0].weight == 1.23456789
+    assert window.document.graph.edges[0].weight == 1.23456789
     window.undo()
-    assert not window.has_unsaved_changes()
+    assert not window.document.dirty
 
     window.tableVertices.item(0, 1).setText("110.0123")
     assert window.save_current_graph()
     monkeypatch.setattr(ui.QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
     monkeypatch.setattr(window, "confirm_action", lambda *args: True)
     window.load_graph_from_file()
-    assert window.graph_positions()[1] == (110.0123, 100.04)
-    assert window.graph.edges[0].weight == 1.23456789
+    assert window.document.positions[1] == (110.0123, 100.04)
+    assert window.document.graph.edges[0].weight == 1.23456789
 
 
 def test_table_editor_starts_with_unrounded_weight(window):
@@ -162,7 +162,7 @@ def test_dirty_close_cancel_then_save_as(window, monkeypatch, tmp_path):
 
     window.close()
     assert window.isVisible()
-    assert window.has_unsaved_changes()
+    assert window.document.dirty
 
     path = tmp_path / "keep.json"
     monkeypatch.setattr(ui.QFileDialog, "getSaveFileName", lambda *args: (str(path), ""))
@@ -170,13 +170,13 @@ def test_dirty_close_cancel_then_save_as(window, monkeypatch, tmp_path):
     QTest.qWait(180)
     assert not window.isVisible()
     assert load_graph(path)[0].vertices == {1}
-    assert not window.has_unsaved_changes()
+    assert not window.document.dirty
 
 
 def test_failed_save_keeps_dirty_document_and_previous_file(window, monkeypatch, tmp_path):
     window.add_vertex_at(QPointF(100, 100))
     assert window.save_current_graph()
-    original = window.current_file_path
+    original = window.document.file_path
     old_bytes = original.read_bytes()
     window.add_vertex_at(QPointF(200, 100))
 
@@ -189,21 +189,21 @@ def test_failed_save_keeps_dirty_document_and_previous_file(window, monkeypatch,
     window.close()
     window.clear_canvas()
     assert window.isVisible()
-    assert window.has_unsaved_changes()
-    assert window.graph.vertices == {1, 2}
+    assert window.document.dirty
+    assert window.document.graph.vertices == {1, 2}
     assert original.read_bytes() == old_bytes
 
     target = tmp_path / "save-as.json"
     monkeypatch.setattr(ui.QFileDialog, "getSaveFileName", lambda *args: (str(target), ""))
     assert not window.save_current_graph_as()
     assert not target.exists()
-    assert window.current_file_path == original
+    assert window.document.file_path == original
     assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_document_replacement_prompts_once_and_undo_restores_dirty_state(window, monkeypatch):
     add_edge(window)
-    undo_count = len(window._undo_stack)
+    undo_count = len(window.document.undo_entries)
     buttons = ui.QMessageBox.StandardButton
     prompts = []
 
@@ -214,12 +214,12 @@ def test_document_replacement_prompts_once_and_undo_restores_dirty_state(window,
     monkeypatch.setattr(ui.QMessageBox, "exec", discard)
     window.clear_canvas()
     assert len(prompts) == 1
-    assert not window.graph.vertices
-    assert not window.has_unsaved_changes()
-    assert len(window._undo_stack) == undo_count + 1
+    assert not window.document.graph.vertices
+    assert not window.document.dirty
+    assert len(window.document.undo_entries) == undo_count + 1
     window.undo()
-    assert window.graph.vertices == {1, 2}
-    assert window.has_unsaved_changes()
+    assert window.document.graph.vertices == {1, 2}
+    assert window.document.dirty
 
 
 def test_undo_revisiting_a_file_compares_against_its_last_saved_version(window, monkeypatch, tmp_path):
@@ -236,18 +236,18 @@ def test_undo_revisiting_a_file_compares_against_its_last_saved_version(window, 
     window.load_graph_from_file()
     window.add_vertex_at(QPointF(200, 100))
     assert window.save_current_graph()
-    assert not window.has_unsaved_changes()
+    assert not window.document.dirty
 
     window.undo()
-    assert window.has_unsaved_changes()
+    assert window.document.dirty
     window.undo()
-    assert window.current_file_path == second
-    assert not window.has_unsaved_changes()
+    assert window.document.file_path == second
+    assert not window.document.dirty
     window.undo()
     window.undo()
-    assert window.current_file_path == first
-    assert window.graph.vertices == {1}
-    assert window.has_unsaved_changes()
+    assert window.document.file_path == first
+    assert window.document.graph.vertices == {1}
+    assert window.document.dirty
 
 
 def queue_to_future(monkeypatch, future=None):
@@ -264,26 +264,26 @@ def test_step_replay_stops_old_preview_and_algorithm_switch_stops_both(window, m
     queue_to_future(monkeypatch)
     window.comboAlgorithm.setCurrentIndex(0)
     window.start_step_mode()
-    window.next_step()
-    assert window.step_index == 1
-    assert window.decision_timer.isActive()
+    window.playback.next()
+    assert window.playback.step_index == 1
+    assert window.playback.decision_timer.isActive()
     assert not window.btnNextStep.isEnabled()
 
-    window.toggle_playback()
-    assert window.step_index == 0
-    assert not window.decision_timer.isActive()
-    assert window.playback_timer.isActive()
-    window.next_step()
-    window.previous_step()
-    assert window.step_index == 0
-    assert not window.decision_timer.isActive()
-    assert not window.playback_timer.isActive()
-    window.toggle_playback()
+    window.playback.toggle()
+    assert window.playback.step_index == 0
+    assert not window.playback.decision_timer.isActive()
+    assert window.playback.playback_timer.isActive()
+    window.playback.next()
+    window.playback.previous()
+    assert window.playback.step_index == 0
+    assert not window.playback.decision_timer.isActive()
+    assert not window.playback.playback_timer.isActive()
+    window.playback.toggle()
     window.comboAlgorithm.setCurrentIndex(1)
-    assert not window.decision_timer.isActive()
-    assert not window.playback_timer.isActive()
-    assert window.last_result is None
-    assert not window.has_unsaved_changes()
+    assert not window.playback.decision_timer.isActive()
+    assert not window.playback.playback_timer.isActive()
+    assert window.playback.result is None
+    assert not window.document.dirty
 
 
 def test_no_progress_or_playback_for_single_vertex(window, monkeypatch):
@@ -345,7 +345,7 @@ def test_shutdown_waits_asynchronously_and_reports_failed_write(window, monkeypa
     window.comboAlgorithm.setCurrentIndex(0)
     window.build_mst()
     assert window.localized_text("history_save_pending", count=1) in window.history_save_status.text()
-    assert not window.has_unsaved_changes()
+    assert not window.document.dirty
 
     window.close()
     QTest.qWait(150)
@@ -427,14 +427,117 @@ def test_history_restores_valid_payload_and_preserves_document_on_failure(window
     data = dict(sent[-1], id=12)
     monkeypatch.setattr(window, "confirm_action", lambda *args: True)
     window.restore_history_calculation(data)
-    assert window.last_result.total_weight == -2.5
-    assert window.step_index == (0 if mode == "step" else None)
-    assert not window.has_unsaved_changes()
+    assert window.playback.result.total_weight == -2.5
+    assert window.playback.step_index == (0 if mode == "step" else None)
+    assert not window.document.dirty
 
-    old_graph, old_result, old_steps = window.graph, window.last_result, list(window._undo_stack)
+    old_graph, old_result, old_steps = window.document.graph, window.playback.result, window.document.undo_entries
     data["steps"][0]["edge"]["end"] = 99
     window.restore_history_calculation(data)
     assert window.warnings == [window.localized_text("history_invalid")]
-    assert window.graph is old_graph
-    assert window.last_result is old_result
-    assert window._undo_stack == old_steps
+    assert window.document.graph is old_graph
+    assert window.playback.result is old_result
+    assert window.document.undo_entries == old_steps
+
+
+def test_table_commands_create_and_delete_edges_and_vertices(window, monkeypatch):
+    window.btnAddVertexTable.click()
+    window.btnAddVertexTable.click()
+    choices = iter([("1", True), ("2", True)])
+    monkeypatch.setattr(ui.QInputDialog, "getItem", lambda *args: next(choices))
+    monkeypatch.setattr(ui.QInputDialog, "getDouble", lambda *args: (-2.25, True))
+    window.btnAddEdgeTable.click()
+    assert window.document.graph.edges[0].weight == -2.25
+    assert window.tableEdges.rowCount() == 1
+    window.tableEdges.selectRow(0)
+    window.btnDeleteEdgeTable.click()
+    assert window.document.graph.edges == ()
+    assert window.tableEdges.rowCount() == 0
+    window.undo()
+    assert window.tableEdges.rowCount() == 1
+    window.tableVertices.selectRow(0)
+    window.btnDeleteVertexTable.click()
+    assert window.document.graph.vertices == {2}
+    assert window.document.positions.keys() == {2}
+    assert window.document.graph.edges == ()
+    window.undo()
+    assert window.document.graph.vertices == {1, 2}
+    assert window.tableEdges.rowCount() == 1
+
+
+def test_context_commands_edit_and_remove_without_losing_precision(window, monkeypatch):
+    add_edge(window)
+    monkeypatch.setattr(ui.QMenu, "exec", lambda menu, point: menu.actions()[0])
+    monkeypatch.setattr(ui.QInputDialog, "getText", lambda *args, **kwargs: ("2.123456789", True))
+    window.show_edge_menu(1, 2, window.pos())
+    assert window.document.graph.edges[0].weight == 2.123456789
+    monkeypatch.setattr(ui.QMenu, "exec", lambda menu, point: menu.actions()[1])
+    window.show_edge_menu(1, 2, window.pos())
+    assert window.document.graph.edges == ()
+    window.undo()
+    assert window.document.graph.edges[0].weight == 2.123456789
+    monkeypatch.setattr(ui.QMenu, "exec", lambda menu, point: menu.actions()[0])
+    window.show_vertex_menu(1, window.pos())
+    assert window.document.graph.vertices == {2}
+    window.undo()
+    assert window.document.positions[1] == (100, 100.04)
+
+
+@pytest.mark.parametrize("language,theme", [("ru", "light"), ("en", "dark")])
+def test_language_and_theme_updates_preserve_document_and_playback(window, monkeypatch, language, theme):
+    add_edge(window)
+    queue_to_future(monkeypatch)
+    window.comboAlgorithm.setCurrentIndex(0)
+    window.start_step_mode()
+    window.playback.next()
+    snapshot = window.document.snapshot()
+    window.on_vertex_clicked(1)
+    window.language = language
+    window.apply_theme(theme)
+    window.update_language()
+    assert window.btnBuildMst.text() == window.localized_text("build_mst")
+    assert window.tableEdges.horizontalHeaderItem(2).text() == window.localized_text("weight")
+    assert window.playback.preview
+    assert window.playback.step_index == 1
+    assert window.pending_vertex == 1
+    assert window.document.snapshot() == snapshot
+    assert "__SPIN_" not in QApplication.instance().styleSheet()
+
+
+def test_event_loader_and_filter_render_on_gui_thread(window, monkeypatch):
+    records = [
+        dict(id=1, created_at=datetime.now(timezone.utc), level="INFO", source="test",
+             event_code="test", message="saved", details={"vertex": 1}),
+        dict(id=2, created_at=datetime.now(timezone.utc), level="WARNING", source="test",
+             event_code="test", message="warning"),
+    ]
+    monkeypatch.setattr("app.views.event_logs_loader.get_events", lambda limit: records)
+    window.btnRefreshEvents.click()
+    QTest.qWait(100)
+    assert window.events_loader is None
+    assert window.tableEvents.rowCount() == 2
+    window.comboEventLevel.setCurrentIndex(window.comboEventLevel.findData("WARNING"))
+    assert window.tableEvents.rowCount() == 1
+    assert window.tableEvents.item(0, 0).text() == "2"
+    window.comboEventLevel.setCurrentIndex(0)
+    assert window.tableEvents.rowCount() == 2
+
+
+def test_generated_graph_has_document_coordinates_and_round_trips(window, monkeypatch):
+    spin = lambda value: SimpleNamespace(value=lambda: value)
+    dialog = SimpleNamespace(
+        exec=lambda: QDialog.DialogCode.Accepted, spinVertexCount=spin(8), spinEdgeCount=spin(12),
+        spinMinWeight=spin(-2), spinMaxWeight=spin(4),
+    )
+    monkeypatch.setattr(ui, "GenerateGraphDialog", lambda *args: dialog)
+    window.btnGenerateGraph.click()
+    assert len(window.document.graph.vertices) == 8
+    assert len(window.document.graph.edges) == 12
+    assert window.document.dirty
+    assert window.document.file_path is None
+    for vertex, position in window.document.positions.items():
+        assert window.graph_scene.vertex_position(vertex) == QPointF(*position)
+    assert window.save_current_graph()
+    graph, positions = load_graph(window.document.file_path)
+    assert graph.edges == window.document.graph.edges
+    assert positions == window.document.positions

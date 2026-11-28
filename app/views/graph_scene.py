@@ -1,24 +1,24 @@
-from math import isfinite
-
 from PyQt6.QtCore import Qt, QPointF, QLineF, pyqtSignal, QRectF, QPoint
 from PyQt6.QtGui import QBrush, QPen, QTransform, QColor, QFont, QPainterPath
 from PyQt6.QtWidgets import QGraphicsScene, QGraphicsSceneMouseEvent, QGraphicsTextItem, QGraphicsPathItem
 from app.core.edge import Edge
 from app.core.algorithms.result import AlgorithmStep
+from app.document import GraphGeometry
 
 
 class GraphScene(QGraphicsScene):
-    MIN_VERTEX_DISTANCE = 50
-
     empty_space_clicked = pyqtSignal(QPointF)
     vertex_clicked = pyqtSignal(object)
     vertex_move_started = pyqtSignal()
     vertex_moved = pyqtSignal(object)
+    vertex_position_changed = pyqtSignal(object, QPointF)
     vertex_context_requested = pyqtSignal(object, QPoint)
     edge_context_requested = pyqtSignal(object, object, QPoint)
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, geometry: GraphGeometry | None = None) -> None:
         super().__init__(parent)
+        self.geometry = geometry or GraphGeometry()
+        self.setSceneRect(self.geometry.left, self.geometry.top, self.geometry.width, self.geometry.height)
         self._vertex_items = {}
         self._edge_items = {}
         self._pressed_vertex = None
@@ -97,6 +97,7 @@ class GraphScene(QGraphicsScene):
 
             circle.setPos(new_pos)
             self.update_connected_edges(self._pressed_vertex)
+            self.vertex_position_changed.emit(self._pressed_vertex, QPointF(new_pos))
 
         event.accept()
 
@@ -188,17 +189,16 @@ class GraphScene(QGraphicsScene):
         badge.setData(1, (first, second))
 
     def contains_vertex_position(self, pos: QPointF) -> bool:
-        # Existing files may contain centers right on the edge of the canvas.
-        return isfinite(pos.x()) and isfinite(pos.y()) and self.sceneRect().contains(pos)
+        return self.geometry.contains((pos.x(), pos.y()))
 
     def vertices_are_separated(self, first: QPointF, second: QPointF) -> bool:
-        return QLineF(first, second).length() >= self.MIN_VERTEX_DISTANCE
+        return self.geometry.separated((first.x(), first.y()), (second.x(), second.y()))
 
     def can_place_vertex(self, pos: QPointF, exclude_vertex: int | None = None) -> bool:
-        return self.contains_vertex_position(pos) and all(
-            self.vertices_are_separated(pos, circle.pos())
-            for vertex_id, circle in self._vertex_items.items()
-            if vertex_id != exclude_vertex
+        return self.geometry.can_place(
+            (pos.x(), pos.y()),
+            {vertex: (circle.pos().x(), circle.pos().y()) for vertex, circle in self._vertex_items.items()},
+            exclude_vertex,
         )
 
     def clear_graph(self) -> None:

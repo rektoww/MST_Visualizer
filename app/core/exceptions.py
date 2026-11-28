@@ -1,4 +1,5 @@
 class GraphError(Exception):
+    #* параметры можно передавать только по имени
     def __init__(self, message: str, *, code: str | None = None, **params) -> None:
         super().__init__(message)
 
@@ -10,7 +11,6 @@ class VertexAlreadyExistsError(GraphError):
 
 class VertexNotFoundError(GraphError):
     pass
-
 
 class GraphFormatError(GraphError, ValueError):
     pass

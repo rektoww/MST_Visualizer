@@ -2,22 +2,24 @@ import logging
 import os
 from pathlib import Path
 
-import json
 from PyQt6 import uic
 from PyQt6.QtWidgets import (
-    QApplication, QDialog, QFileDialog, QGraphicsView, QInputDialog, QLabel, QLineEdit,
-    QMainWindow, QMenu, QMessageBox, QStyledItemDelegate, QTableWidgetItem,
+    QApplication, QDialog, QFileDialog, QGraphicsView, QInputDialog, QLabel,
+    QMainWindow, QMenu, QMessageBox, QTableWidgetItem,
 )
 from PyQt6.QtCore import Qt, QPointF, QEvent, QTimer, QPoint, QSettings
 from PyQt6.QtGui import QShortcut, QKeySequence
 
 from app.core.graph import Graph
+from app.document import GraphDocument
 from app.views.graph_scene import GraphScene
+from app.views.playback import AlgorithmPlayback
+from app.views.table_helpers import ExactNumberDelegate, calculation_id_at, show_calculations, show_events
 from app.core.exceptions import GraphError
 from app.views.generate_graph_dialog import GenerateGraphDialog
 from app.core.graph_generator import generate_random_graph
-from app.core.graph_storage import save_graph, load_graph, graph_to_dict, edge_to_dict
-from app.database.calculations import decode_calculation
+from app.core.graph_storage import load_graph
+from app.core.calculation_storage import calculation_to_dict, decode_calculation
 from app.views.settings_dialog import SettingsDialog
 from app.views.calculations_loader import CalculationsLoader, CalculationDetailsLoader
 from app.i18n import translate
@@ -34,24 +36,6 @@ from time import monotonic, perf_counter
 
 logger = logging.getLogger(__name__)
 SHUTDOWN_TIMEOUT_SECONDS = 8
-
-
-class ExactNumberDelegate(QStyledItemDelegate):
-    def setEditorData(self, editor, index) -> None:
-        super().setEditorData(editor, index)
-        value = index.data(Qt.ItemDataRole.UserRole)
-        if value is not None and isinstance(editor, QLineEdit):
-            editor.setText(str(value))
-            editor.selectAll()
-
-
-class SortableTableItem(QTableWidgetItem):
-    def __lt__(self, other: QTableWidgetItem) -> bool:
-        value = self.data(Qt.ItemDataRole.UserRole)
-        other_value = other.data(Qt.ItemDataRole.UserRole)
-        if value is not None and other_value is not None:
-            return value < other_value
-        return super().__lt__(other)
 
 
 class MainWindow(QMainWindow):
@@ -84,7 +68,7 @@ class MainWindow(QMainWindow):
         # Пути и состояние приложения
         container_graphs_dir = os.getenv("MST_GRAPH_DIR")
         self.graphs_dir = Path(container_graphs_dir) if container_graphs_dir else project_dir / "data" / "graphs"
-        self.current_file_path: Path | None = None
+        self.document = GraphDocument()
         self.history_loader: CalculationsLoader | None = None
         self.calculation_loader: CalculationDetailsLoader | None = None
         self.history_records: list[dict] = []
@@ -92,11 +76,7 @@ class MainWindow(QMainWindow):
         self.events_records: list[dict] = []
 
         self.pending_vertex: int | None = None
-        self.last_result = None
-        self.execution_time_ms: float | None = None
-        self.step_index: int | None = None
-        self._undo_stack = []
-        self._clean_state = (frozenset(), frozenset(), {})
+        self.playback = AlgorithmPlayback(self)
         self._close_prompt_active = False
         self._external_shutdown = False
         self._shutdown_deadline = None
@@ -113,9 +93,7 @@ class MainWindow(QMainWindow):
         self.background_timer.timeout.connect(self.poll_background_work)
 
         # Граф и графическая сцена
-        self.graph = Graph()
-        self.graph_scene = GraphScene(self)
-        self.graph_scene.setSceneRect(0, 0, 1200, 900)
+        self.graph_scene = GraphScene(self, self.document.geometry)
         self.tableVertices.setItemDelegate(ExactNumberDelegate(self.tableVertices))
         self.tableEdges.setItemDelegate(ExactNumberDelegate(self.tableEdges))
         for table in (self.tableHistory, self.tableEvents):
@@ -139,15 +117,11 @@ class MainWindow(QMainWindow):
         self.progressSteps.setVisible(False)
         self.comboPlaybackSpeed.setCurrentIndex(1)
 
-        # Таймеры пошагового воспроизведения
-        self.playback_timer = QTimer(self)
-        self.playback_timer.setInterval(1000)
-
-        self.decision_timer = QTimer(self)
-        self.decision_timer.setSingleShot(True)
+        self.playback.changed.connect(self.render_playback)
 
         # Сигналы графической сцены
         self.graph_scene.vertex_move_started.connect(self.begin_vertex_move)
+        self.graph_scene.vertex_position_changed.connect(self.on_vertex_position_changed)
         self.graph_scene.vertex_moved.connect(
             lambda vertex_id: self.statusBar().showMessage(self.localized_text("vertex_moved", vertex_id=vertex_id))
         )
@@ -166,13 +140,10 @@ class MainWindow(QMainWindow):
 
         # Управление пошаговым воспроизведением
         self.btnStepMode.clicked.connect(self.start_step_mode)
-        self.btnPreviousStep.clicked.connect(self.previous_step)
-        self.btnNextStep.clicked.connect(self.next_step)
-        self.btnPlayPause.clicked.connect(self.toggle_playback)
-        self.comboPlaybackSpeed.currentIndexChanged.connect(self.change_playback_speed)
-
-        self.playback_timer.timeout.connect(self.advance_playback)
-        self.decision_timer.timeout.connect(self.finish_step_preview)
+        self.btnPreviousStep.clicked.connect(self.playback.previous)
+        self.btnNextStep.clicked.connect(self.playback.next)
+        self.btnPlayPause.clicked.connect(self.playback.toggle)
+        self.comboPlaybackSpeed.currentIndexChanged.connect(self.playback.change_speed)
 
         # Редактирование графа через таблицы
         self.btnAddVertexTable.clicked.connect(self.add_vertex_from_table)
@@ -238,29 +209,9 @@ class MainWindow(QMainWindow):
         finally:
             dialog.deleteLater()
 
-    def graph_positions(self) -> dict[int, tuple[float, float]]:
-        positions = {}
-        for vertex_id in self.graph.vertices:
-            position = self.graph_scene.vertex_position(vertex_id)
-            positions[vertex_id] = (position.x(), position.y())
-        return positions
-
-    def graph_state(self) -> tuple:
-        return self.graph.vertices, frozenset(self.graph.edges), self.graph_positions()
-
-    def has_unsaved_changes(self) -> bool:
-        return self.graph_state() != self._clean_state
-
-    def mark_file_clean(self) -> None:
-        self._clean_state = self.graph_state()
-        # Undo can revisit this file after working on a different document.
-        for index, (vertices, edges, positions, path, _, restore_path) in enumerate(self._undo_stack):
-            if restore_path and path == self.current_file_path:
-                self._undo_stack[index] = (vertices, edges, positions, path, self._clean_state, restore_path)
-
     def confirm_document_change(self, title_key: str, message_key: str | None = None) -> bool:
-        if not self.has_unsaved_changes():
-            return message_key is None or not self.graph.vertices or self.confirm_action(title_key, message_key)
+        if not self.document.dirty:
+            return message_key is None or not self.document.graph.vertices or self.confirm_action(title_key, message_key)
 
         dialog = QMessageBox(self)
         dialog.setIcon(QMessageBox.Icon.Warning)
@@ -280,7 +231,7 @@ class MainWindow(QMainWindow):
         if self._external_shutdown:
             return False
         if choice == buttons.Save:
-            return self.save_current_graph_as() if self.current_file_path is None else self.save_current_graph()
+            return self.save_current_graph_as() if self.document.file_path is None else self.save_current_graph()
         return choice == buttons.Discard
 
     def closeEvent(self, event) -> None:
@@ -301,8 +252,7 @@ class MainWindow(QMainWindow):
             if not can_close and not self._external_shutdown:
                 return
 
-        self.pause_playback()
-        self.decision_timer.stop()
+        self.playback.stop()
         self._deferred_calculation = None
         self._failures_at_shutdown = self._history_save_failures
         self._shutdown_deadline = monotonic() + SHUTDOWN_TIMEOUT_SECONDS
@@ -311,7 +261,7 @@ class MainWindow(QMainWindow):
 
     def request_shutdown(self) -> None:
         self._external_shutdown = True
-        if self.has_unsaved_changes():
+        if self.document.dirty:
             logger.warning("Application stopped with unsaved graph changes")
         popup = QApplication.activePopupWidget()
         if popup is not None:
@@ -377,19 +327,16 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(self.localized_text("algorithm_selected", algorithm=algorithm))
 
     def add_vertex_at(self, pos: QPointF) -> None:
-        if not self.graph_scene.contains_vertex_position(pos):
+        position = (pos.x(), pos.y())
+        if not self.document.geometry.contains(position):
             self.statusBar().showMessage(self.localized_text("vertex_out_of_bounds"))
             return
-        if not self.graph_scene.can_place_vertex(pos):
+        if not self.document.geometry.can_place(position, self.document.positions):
             self.statusBar().showMessage(self.localized_text("vertex_too_close"))
             return
 
-        self.save_undo()
+        vertex_id = self.document.add_vertex(position)
         self.invalidate_mst()
-
-        vertex_id = max(self.graph.vertices, default=0) + 1
-
-        self.graph.add_vertex(vertex_id)
         self.graph_scene.add_vertex(vertex_id, pos)
         self.refresh_tables()
         self.statusBar().showMessage(self.localized_text("vertex_added", vertex_id=vertex_id))
@@ -409,7 +356,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(self.localized_text("vertex_selection_cancelled"))
             return
 
-        if self.graph.has_edge(first, vertex_id):
+        if self.document.graph.has_edge(first, vertex_id):
             QMessageBox.warning(
                 self, self.localized_text("edge_exists_title"),
                 self.localized_text("vertices_already_connected", first=first, second=vertex_id)
@@ -425,10 +372,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(self.localized_text("edge_add_cancelled"))
             return
 
-        self.save_undo()
-
         try:
-            self.graph.add_edge(first, vertex_id, weight)
+            self.document.add_edge(first, vertex_id, weight)
         except GraphError as error:
             QMessageBox.warning(self, self.localized_text("edge_add_error_title"), self.localized_error(error))
             return
@@ -458,151 +403,92 @@ class MainWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     def clear_canvas(self) -> None:
-        if not self.graph.vertices:
+        if not self.document.graph.vertices:
             self.statusBar().showMessage(self.localized_text("canvas_already_empty"))
             return
-
         if not self.confirm_document_change("clear_canvas_title", "clear_canvas_question"):
             return
-
-        self.save_undo(restore_file_path=True)
-
-        self.current_file_path = None
-        self.graph = Graph()
-        self.graph_scene.clear_graph()
-        self.pending_vertex = None
-        self.graphView.resetTransform()
-        self._clean_state = self.graph_state()
-
-        self.invalidate_mst()
-
-        self.refresh_tables()
+        self.replace_document(Graph(), {})
         self.statusBar().showMessage(self.localized_text("canvas_cleared"))
 
     def build_mst(self) -> None:
-        self.pause_playback()
-        self.decision_timer.stop()
-        algorithm_index = self.comboAlgorithm.currentIndex()
-
-        if algorithm_index not in (0, 1):
-            QMessageBox.warning(self, self.localized_text("algorithm_not_selected_title"), self.localized_text("select_algorithm_first"))
-            return
-
-        try:
-            started = perf_counter()
-
-            result = kruskal(self.graph) if algorithm_index == 0 else prim(self.graph)
-
-            self.execution_time_ms = (perf_counter() - started) * 1000
-
-        except GraphError as error:
-            QMessageBox.warning(self, self.localized_text("build_error_title"), self.localized_error(error))
-            return
-
-        self.last_result = result
-        self.step_index = None
-        self.clear_vertex_selection()
-        self.update_result_labels()
-        self.btnPreviousStep.setEnabled(False)
-        self.btnNextStep.setEnabled(False)
-        self.btnPlayPause.setEnabled(False)
-        self.graph_scene.show_mst(result.edges)
-        self.btnShowOriginalGraph.setEnabled(True)
-        self.queue_current_calculation(result, algorithm_index, "build")
-
-        self.statusBar().showMessage(
-            self.localized_text("mst_built", count=len(result.edges), weight=f"{result.total_weight:g}")
-        )
-
-        self.progressSteps.setVisible(False)
+        self.run_algorithm(step_mode=False)
 
     def show_original_graph(self) -> None:
-        self.pause_playback()
-        self.decision_timer.stop()
-        self.graph_scene.show_original_graph()
-        self.clear_vertex_selection()
-
-        self.step_index = None
-        self.btnPreviousStep.setEnabled(False)
-        self.btnNextStep.setEnabled(False)
-        self.btnPlayPause.setEnabled(False)
-        self.btnShowOriginalGraph.setEnabled(False)
-        self.last_result = None
-        self.execution_time_ms = None
-        self.update_result_labels()
-
+        self.invalidate_mst()
         self.statusBar().showMessage(self.localized_text("original_graph_shown"))
 
-        self.progressSteps.setVisible(False)
-
     def invalidate_mst(self) -> None:
-        self.pause_playback()
-        self.decision_timer.stop()
-        self.last_result = None
-        self.step_index = None
-        self.execution_time_ms = None
         self.clear_vertex_selection()
-
-        self.update_result_labels()
-
-        self.graph_scene.show_original_graph()
-
-        self.btnShowOriginalGraph.setEnabled(False)
-        self.btnPreviousStep.setEnabled(False)
-        self.btnNextStep.setEnabled(False)
-        self.btnPlayPause.setEnabled(False)
-
-        self.progressSteps.setVisible(False)
+        self.playback.reset()
 
     def start_step_mode(self) -> None:
-        self.pause_playback()
-        self.decision_timer.stop()
+        self.run_algorithm(step_mode=True)
+
+    def run_algorithm(self, step_mode: bool) -> None:
+        self.playback.stop()
         algorithm_index = self.comboAlgorithm.currentIndex()
-
         if algorithm_index not in (0, 1):
-            QMessageBox.warning(self, self.localized_text("algorithm_not_selected_title"), self.localized_text("select_algorithm_first"))
+            QMessageBox.warning(self, self.localized_text("algorithm_not_selected_title"),
+                                self.localized_text("select_algorithm_first"))
             return
-
         try:
             started = perf_counter()
-            result = kruskal(self.graph) if algorithm_index == 0 else prim(self.graph)
-            self.execution_time_ms = (perf_counter() - started) * 1000
+            result = kruskal(self.document.graph) if algorithm_index == 0 else prim(self.document.graph)
+            duration_ms = (perf_counter() - started) * 1000
         except GraphError as error:
-            QMessageBox.warning(self, self.localized_text("step_mode"), self.localized_error(error))
+            title = "step_mode" if step_mode else "build_error_title"
+            QMessageBox.warning(self, self.localized_text(title), self.localized_error(error))
             return
 
         self.clear_vertex_selection()
+        self.playback.set_result(result, duration_ms, step_mode)
+        self.queue_current_calculation(result, algorithm_index, "step" if step_mode else "build")
+        if not step_mode:
+            self.statusBar().showMessage(
+                self.localized_text("mst_built", count=len(result.edges), weight=f"{result.total_weight:g}")
+            )
 
-        self.last_result = result
-        self.step_index = 0
-        self.btnShowOriginalGraph.setEnabled(True)
-        self.queue_current_calculation(result, algorithm_index, "step")
+    def render_playback(self) -> None:
+        result = self.playback.result
+        step_index = self.playback.step_index
+        self.btnPlayPause.setText(self.localized_text("pause" if self.playback.playing else "play"))
+        self.btnShowOriginalGraph.setEnabled(result is not None)
+        self.update_result_labels()
+        if result is None or step_index is None:
+            self.btnPreviousStep.setEnabled(False)
+            self.btnNextStep.setEnabled(False)
+            self.btnPlayPause.setEnabled(False)
+            self.progressSteps.setVisible(False)
+            if result is None:
+                self.graph_scene.show_original_graph()
+            else:
+                self.graph_scene.show_mst(result.edges)
+            return
 
         self.update_step_view()
 
-    def update_step_view(self, preview: bool = False) -> None:
-        if self.step_index is None or self.last_result is None:
-            return
+    def update_step_view(self) -> None:
+        preview = self.playback.preview
 
-        steps = self.last_result.steps
-        self.graph_scene.show_algorithm_step(steps, self.step_index, preview)
+        steps = self.playback.result.steps
+        self.graph_scene.show_algorithm_step(steps, self.playback.step_index, preview)
         self.progressSteps.setVisible(bool(steps))
         self.progressSteps.setRange(0, len(steps))
-        self.progressSteps.setValue(self.step_index)
-        self.update_result_labels(preview)
+        self.progressSteps.setValue(self.playback.step_index)
         self.progressSteps.setFormat(translate("step_progress", self.language))
 
-        self.btnPreviousStep.setEnabled(self.step_index > 0)
-        self.btnNextStep.setEnabled(self.step_index < len(steps))
+        self.btnPreviousStep.setEnabled(self.playback.step_index > 0)
+        self.btnNextStep.setEnabled(self.playback.step_index < len(steps))
 
         self.btnPlayPause.setEnabled(bool(steps))
 
         if not steps:
             message = self.localized_text("single_vertex_mst")
-        elif self.step_index == 0:
+        elif self.playback.step_index == 0:
             message = self.localized_text("step_mode_started", count=len(steps))
         else:
-            step = steps[self.step_index - 1]
+            step = steps[self.playback.step_index - 1]
             decision_key = (
                 "step_preview" if preview
                 else "step_accepted" if step.accepted
@@ -612,7 +498,7 @@ class MainWindow(QMainWindow):
 
             message = self.localized_text(
                 "step_status",
-                current=self.step_index,
+                current=self.playback.step_index,
                 total=len(steps),
                 start=step.edge.start,
                 end=step.edge.end,
@@ -620,146 +506,48 @@ class MainWindow(QMainWindow):
                 decision=decision
             )
 
-            if self.step_index == len(steps) and not preview:
+            if self.playback.step_index == len(steps) and not preview:
                 message += self.localized_text(
                     "step_mst_finished",
-                    weight=f"{self.last_result.total_weight:g}"
+                    weight=f"{self.playback.result.total_weight:g}"
                 )
 
         self.statusBar().showMessage(message)
 
-    def next_step(self) -> None:
-        self.pause_playback()
-        self.advance_playback()
-
-    def previous_step(self) -> None:
-        self.pause_playback()
-        self.decision_timer.stop()
-
-        if self.step_index is None:
-            return
-
-        if self.step_index > 0:
-            self.step_index -= 1
-            self.update_step_view()
-
-    def toggle_playback(self) -> None:
-        if self.step_index is None or self.last_result is None:
-            return
-
-        if not self.last_result.steps:
-            return
-
-        if self.playback_timer.isActive():
-            self.pause_playback()
-            return
-
-        if self.step_index == len(self.last_result.steps):
-            self.decision_timer.stop()
-            self.step_index = 0
-            self.update_step_view()
-
-        self.playback_timer.start()
-        self.btnPlayPause.setText(translate("pause", self.language))
-
-    def pause_playback(self) -> None:
-        self.playback_timer.stop()
-        self.btnPlayPause.setText(translate("play", self.language))
-
-    def advance_playback(self) -> None:
-        if self.step_index is None or self.last_result is None:
-            self.pause_playback()
-            return
-
-        if self.step_index >= len(self.last_result.steps):
-            self.pause_playback()
-            return
-
-        self.decision_timer.stop()
-
-        self.step_index += 1
-        self.update_step_view(preview=True)
-
-        duration = min(350, max(120, self.playback_timer.interval() // 3))
-        self.decision_timer.start(duration)
-
-        if self.step_index == len(self.last_result.steps):
-            self.pause_playback()
-
-    def change_playback_speed(self, index: int) -> None:
-        intervals = (2000, 1000, 500)
-
-        if 0 <= index < len(intervals):
-            self.playback_timer.setInterval(intervals[index])
-
-    def finish_step_preview(self) -> None:
-        if self.step_index is not None and self.last_result is not None:
-            self.update_step_view()
-
-    def save_undo(self, restore_file_path: bool = False) -> None:
-        state = (tuple(sorted(self.graph.vertices)), self.graph.edges, self.graph_positions(),
-                 self.current_file_path, self._clean_state, restore_file_path)
-        self._undo_stack.append(state)
-
-        if len(self._undo_stack) > 50:
-            self._undo_stack.pop(0)
-
     def undo(self) -> None:
-        if not self._undo_stack:
+        if not self.document.undo():
             self.statusBar().showMessage(self.localized_text("nothing_to_undo"))
             return
-
-        vertices, edges, positions, file_path, clean_state, restore_file_path = self._undo_stack.pop()
-        self.pending_vertex = None
-
         self.invalidate_mst()
-        self.graph = Graph()
-
-        for vertex_id in vertices:
-            self.graph.add_vertex(vertex_id)
-
-        for edge in edges:
-            self.graph.add_edge(edge.start, edge.end, edge.weight)
-
-        self.graph_scene.clear_graph()
-
-        for vertex_id in vertices:
-            self.graph_scene.add_vertex(vertex_id, QPointF(*positions[vertex_id]))
-
-        for edge in edges:
-            self.graph_scene.add_edge(edge.start, edge.end, edge.weight)
-
-        if restore_file_path and (file_path is None or file_path != self.current_file_path):
-            self.current_file_path = file_path
-            self._clean_state = clean_state
-
-        self.refresh_tables()
+        self.rebuild_scene()
         self.statusBar().showMessage(self.localized_text("last_action_undone"))
 
     def begin_vertex_move(self) -> None:
-        self.save_undo()
+        self.document.save_undo()
         self.invalidate_mst()
+
+    def on_vertex_position_changed(self, vertex_id: int, position: QPointF) -> None:
+        self.document.move_vertex(vertex_id, (position.x(), position.y()), record_undo=False)
 
     def clear_vertex_selection(self) -> None:
         self.pending_vertex = None
         self.graph_scene.select_vertex(None)
 
     def rebuild_scene(self) -> None:
-        positions = {
-            vertex_id: self.graph_scene.vertex_position(vertex_id)
-            for vertex_id in self.graph.vertices
-        }
-
         self.graph_scene.clear_graph()
-
-        for vertex_id in sorted(self.graph.vertices):
-            self.graph_scene.add_vertex(vertex_id, positions[vertex_id])
-
-        for edge in self.graph.edges:
+        for vertex_id, position in sorted(self.document.positions.items()):
+            self.graph_scene.add_vertex(vertex_id, QPointF(*position))
+        for edge in self.document.graph.edges:
             self.graph_scene.add_edge(edge.start, edge.end, edge.weight)
-
         self.graph_scene.select_vertex(self.pending_vertex)
         self.refresh_tables()
+
+    def replace_document(self, graph: Graph, positions: dict[int, tuple[float, float]],
+                         file_path: Path | None = None, *, clean: bool = True) -> None:
+        self.document.replace(graph, positions, file_path, clean=clean)
+        self.invalidate_mst()
+        self.graphView.resetTransform()
+        self.rebuild_scene()
 
     def show_vertex_menu(self, vertex_id: int, pos: QPoint) -> None:
         menu = QMenu(self)
@@ -773,8 +561,7 @@ class MainWindow(QMainWindow):
         if action != delete_action:
             return
 
-        self.save_undo()
-        self.graph.remove_vertex(vertex_id)
+        self.document.remove_vertex(vertex_id)
         self.invalidate_mst()
         self.rebuild_scene()
 
@@ -794,8 +581,7 @@ class MainWindow(QMainWindow):
             menu.deleteLater()
 
         if action == delete_action:
-            self.save_undo()
-            self.graph.remove_edge(start, end)
+            self.document.remove_edge(start, end)
             self.invalidate_mst()
             self.rebuild_scene()
             self.pending_vertex = None
@@ -803,7 +589,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(self.localized_text("edge_removed", start=start, end=end))
 
         elif action == edit_action:
-            edge = next(e for e in self.graph.edges if e.start == start and e.end == end)
+            edge = next(e for e in self.document.graph.edges if e.start == start and e.end == end)
 
             text, ok = QInputDialog.getText(
                 self, self.localized_text("change_weight_title"),
@@ -816,8 +602,7 @@ class MainWindow(QMainWindow):
             if weight is None or weight == edge.weight:
                 return
 
-            self.save_undo()
-            self.graph.set_edge_weight(start, end, weight)
+            self.document.set_edge_weight(start, end, weight)
             self.invalidate_mst()
             self.rebuild_scene()
             self.pending_vertex = None
@@ -827,11 +612,12 @@ class MainWindow(QMainWindow):
 
     def refresh_tables(self) -> None:
         self.tableVertices.blockSignals(True)
-        vertices = sorted(self.graph.vertices)
+        vertices = sorted(self.document.graph.vertices)
+        positions = self.document.positions
         self.tableVertices.setRowCount(len(vertices))
 
         for row, vertex_id in enumerate(vertices):
-            pos = self.graph_scene.vertex_position(vertex_id)
+            pos = QPointF(*positions[vertex_id])
             values = (str(vertex_id), f"{pos.x():.1f}", f"{pos.y():.1f}")
 
             for column, value in enumerate(values):
@@ -847,7 +633,7 @@ class MainWindow(QMainWindow):
         self.tableVertices.blockSignals(False)
 
         self.tableEdges.blockSignals(True)
-        edges = self.graph.edges
+        edges = self.document.graph.edges
         self.tableEdges.setRowCount(len(edges))
 
         for row, edge in enumerate(edges):
@@ -884,15 +670,14 @@ class MainWindow(QMainWindow):
         start = int(self.tableEdges.item(row, 0).text())
         end = int(self.tableEdges.item(row, 1).text())
 
-        edge = next(e for e in self.graph.edges if e.start == start and e.end == end)
+        edge = next(e for e in self.document.graph.edges if e.start == start and e.end == end)
 
         weight = self.parse_weight(item.text())
         if weight is None or weight == edge.weight:
             self.refresh_tables()
             return
 
-        self.save_undo()
-        self.graph.set_edge_weight(start, end, weight)
+        self.document.set_edge_weight(start, end, weight)
         self.invalidate_mst()
         self.rebuild_scene()
 
@@ -912,7 +697,7 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, self.localized_text("add_vertex_title"), self.localized_text("no_space_for_vertex"))
 
     def add_edge_from_table(self) -> None:
-        vertices = [str(vertex_id) for vertex_id in sorted(self.graph.vertices)]
+        vertices = [str(vertex_id) for vertex_id in sorted(self.document.graph.vertices)]
 
         if len(vertices) < 2:
             QMessageBox.warning(self, self.localized_text("add_edge_title"), self.localized_text("requires_two_vertices"))
@@ -938,7 +723,7 @@ class MainWindow(QMainWindow):
 
         start, end = int(first), int(second)
 
-        if self.graph.has_edge(start, end):
+        if self.document.graph.has_edge(start, end):
             QMessageBox.warning(self, self.localized_text("add_edge_title"), self.localized_text("edge_already_exists"))
             return
 
@@ -950,8 +735,7 @@ class MainWindow(QMainWindow):
         if not ok:
             return
 
-        self.save_undo()
-        self.graph.add_edge(start, end, weight)
+        self.document.add_edge(start, end, weight)
         self.invalidate_mst()
         self.graph_scene.add_edge(start, end, weight)
         self.refresh_tables()
@@ -967,8 +751,7 @@ class MainWindow(QMainWindow):
 
         vertex_id = int(self.tableVertices.item(row, 0).text())
 
-        self.save_undo()
-        self.graph.remove_vertex(vertex_id)
+        self.document.remove_vertex(vertex_id)
         self.invalidate_mst()
         self.rebuild_scene()
 
@@ -987,8 +770,7 @@ class MainWindow(QMainWindow):
         start = int(self.tableEdges.item(row, 0).text())
         end = int(self.tableEdges.item(row, 1).text())
 
-        self.save_undo()
-        self.graph.remove_edge(start, end)
+        self.document.remove_edge(start, end)
         self.invalidate_mst()
         self.rebuild_scene()
 
@@ -1004,7 +786,7 @@ class MainWindow(QMainWindow):
         row = item.row()
         vertex_id = int(self.tableVertices.item(row, 0).text())
 
-        old_pos = self.graph_scene.vertex_position(vertex_id)
+        old_pos = QPointF(*self.document.positions[vertex_id])
         try:
             value = float(item.text().replace(",", "."))
             if not isfinite(value):
@@ -1030,7 +812,7 @@ class MainWindow(QMainWindow):
             self.refresh_tables()
             return
 
-        self.save_undo()
+        self.document.move_vertex(vertex_id, (new_pos.x(), new_pos.y()))
         self.invalidate_mst()
         self.graph_scene.move_vertex(vertex_id, new_pos)
         self.refresh_tables()
@@ -1078,32 +860,14 @@ class MainWindow(QMainWindow):
         if not self.confirm_document_change("generate_graph_title", "replace_graph_prompt"):
             return
 
-        self.save_undo(restore_file_path=True)
-        self.invalidate_mst()
-        self.pending_vertex = None
-        self.current_file_path = None
-        self._clean_state = (frozenset(), frozenset(), {})
-
-        self.graph = new_graph
-        self.graph_scene.clear_graph()
-        self.graphView.resetTransform()
-
         rect = self.graph_scene.sceneRect()
         center = rect.center()
         radius = min(rect.width(), rect.height()) * 0.33
-
-        for index, vertex_id in enumerate(sorted(self.graph.vertices)):
+        positions = {}
+        for index, vertex_id in enumerate(sorted(new_graph.vertices)):
             angle = 2 * pi * index / vertex_count - pi / 2
-
-            x = center.x() + radius * cos(angle)
-            y = center.y() + radius * sin(angle)
-
-            self.graph_scene.add_vertex(vertex_id, QPointF(x, y))
-
-        for edge in self.graph.edges:
-            self.graph_scene.add_edge(edge.start, edge.end, edge.weight)
-
-        self.refresh_tables()
+            positions[vertex_id] = (center.x() + radius * cos(angle), center.y() + radius * sin(angle))
+        self.replace_document(new_graph, positions, clean=False)
         self.tabGraphEditor.setCurrentWidget(self.tabCanvas)
 
         self.statusBar().showMessage(
@@ -1112,7 +876,7 @@ class MainWindow(QMainWindow):
 
     def write_graph_to_file(self, path: Path) -> bool:
         try:
-            save_graph(self.graph, self.graph_positions(), path)
+            self.document.save(path)
         except GraphError as error:
             QMessageBox.critical(
                 self, self.localized_text("save_error_title"), self.localized_error(error)
@@ -1123,14 +887,12 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, self.localized_text("save_error_title"), self.localized_text("graph_write_error"))
             return False
 
-        self.current_file_path = path
-        self.mark_file_clean()
         self.statusBar().showMessage(self.localized_text("graph_saved", filename=path.name))
         return True
 
     def save_current_graph(self) -> bool:
-        if self.current_file_path is not None:
-            return self.write_graph_to_file(self.current_file_path)
+        if self.document.file_path is not None:
+            return self.write_graph_to_file(self.document.file_path)
 
         index = 1
 
@@ -1146,7 +908,7 @@ class MainWindow(QMainWindow):
 
     def save_current_graph_as(self) -> bool:
         suggested_path = (
-                self.current_file_path
+                self.document.file_path
                 or self.graphs_dir / "graph.json"
         )
 
@@ -1167,19 +929,6 @@ class MainWindow(QMainWindow):
 
         return self.write_graph_to_file(path)
 
-    def validate_graph_positions(self, positions: dict[int, tuple[float, float]]) -> None:
-        checked = {}
-        for vertex_id, position in positions.items():
-            point = QPointF(*position)
-            if not self.graph_scene.contains_vertex_position(point):
-                raise GraphError("Вершина находится за пределами полотна",
-                                 code="loaded_vertex_out_of_bounds", vertex_id=vertex_id)
-            for other_id, other_point in checked.items():
-                if not self.graph_scene.vertices_are_separated(point, other_point):
-                    raise GraphError("Вершины слишком близко", code="loaded_vertices_too_close",
-                                     first=other_id, second=vertex_id)
-            checked[vertex_id] = point
-
     def load_graph_from_file(self) -> None:
         filename, _ = QFileDialog.getOpenFileName(
             self, self.localized_text("load_graph_title"),
@@ -1193,7 +942,7 @@ class MainWindow(QMainWindow):
 
         try:
             new_graph, positions = load_graph(path)
-            self.validate_graph_positions(positions)
+            self.document.geometry.validate(positions)
         except GraphError as error:
             QMessageBox.warning(self, self.localized_text("load_error_title"), self.localized_error(error))
             return
@@ -1205,26 +954,7 @@ class MainWindow(QMainWindow):
         if not self.confirm_document_change("load_graph_title", "replace_graph_prompt"):
             return
 
-        self.save_undo(restore_file_path=True)
-        self.invalidate_mst()
-        self.pending_vertex = None
-
-        self.graph = new_graph
-        self.graph_scene.clear_graph()
-        self.graphView.resetTransform()
-
-        for vertex_id, (x, y) in sorted(positions.items()):
-            self.graph_scene.add_vertex(vertex_id, QPointF(x, y))
-
-        for edge in self.graph.edges:
-            self.graph_scene.add_edge(
-                edge.start, edge.end, edge.weight
-            )
-
-        self.current_file_path = path
-        self.mark_file_clean()
-
-        self.refresh_tables()
+        self.replace_document(new_graph, positions, path)
         self.tabGraphEditor.setCurrentWidget(self.tabCanvas)
 
         self.statusBar().showMessage(self.localized_text("graph_loaded", filename=path.name))
@@ -1338,12 +1068,12 @@ class MainWindow(QMainWindow):
         self.comboAlgorithm.blockSignals(False)
 
         # Пошаговое воспроизведение
-        playback_key = "pause" if self.playback_timer.isActive() else "play"
+        playback_key = "pause" if self.playback.playing else "play"
         self.btnPlayPause.setText(translate(playback_key, lang))
         self.progressSteps.setFormat(translate("step_progress", lang))
 
         # Обновление результатов
-        self.update_result_labels(preview=self.decision_timer.isActive())
+        self.update_result_labels()
         self.render_history_save_status()
 
         self.render_event_logs()
@@ -1351,62 +1081,26 @@ class MainWindow(QMainWindow):
         if self.history_records:
             self.show_history(self.history_records)
 
-    def update_result_labels(self, preview: bool = False) -> None:
-        if self.last_result is None:
-            weight_text = "—"
-            edge_count = 0
-
-        elif self.step_index is None:
-            weight_text = f"{self.last_result.total_weight:g}"
-            edge_count = len(self.last_result.edges)
-
-        else:
-            steps = self.last_result.steps[:self.step_index]
-
-            if preview:
-                steps = steps[:-1]
-
-            selected_edges = [
-                step.edge for step in steps if step.accepted
-            ]
-
-            edge_count = len(selected_edges)
-            weight = sum(edge.weight for edge in selected_edges)
+    def update_result_labels(self) -> None:
+        result = self.playback.result
+        edges = self.playback.selected_edges
+        weight_text = "—"
+        if result is not None:
+            weight = result.total_weight if self.playback.step_index is None else sum(edge.weight for edge in edges)
             weight_text = f"{weight:g}"
-
-        self.labelTotalWeight.setText(
-            translate("total_weight", self.language).format(
-                value=weight_text
-            )
-        )
-
-        self.labelSelectedEdges.setText(
-            translate("selected_edges", self.language).format(
-                count=edge_count
-            )
-        )
-
+        self.labelTotalWeight.setText(self.localized_text("total_weight", value=weight_text))
+        self.labelSelectedEdges.setText(self.localized_text("selected_edges", count=len(edges)))
         time_value = "—"
-
-        if self.execution_time_ms is not None:
+        if self.playback.duration_ms is not None:
             unit = "мс" if self.language == "ru" else "ms"
-            time_value = f"{self.execution_time_ms:.3f} {unit}"
-
+            time_value = f"{self.playback.duration_ms:.3f} {unit}"
         self.labelExecutionTime.setText(self.localized_text("execution_time", value=time_value))
 
     def queue_current_calculation(self, result: MSTResult, algorithm_index: int, run_mode: str) -> None:
-        data = {
-            "algorithm": "kruskal" if algorithm_index == 0 else "prim",
-            "run_mode": run_mode,
-            "vertex_count": len(self.graph.vertices),
-            "edge_count": len(self.graph.edges),
-            "graph_data": graph_to_dict(self.graph, self.graph_positions()),
-            "result_edges": [edge_to_dict(edge) for edge in result.edges],
-            "steps": [{"edge": edge_to_dict(step.edge), "accepted": step.accepted} for step in result.steps],
-            "total_weight": result.total_weight,
-            "duration_ms": self.execution_time_ms
-        }
-
+        data = calculation_to_dict(
+            self.document.graph, self.document.positions, result,
+            "kruskal" if algorithm_index == 0 else "prim", run_mode, self.playback.duration_ms,
+        )
         self._calculation_saves.append(queue_calculation(data))
         self.background_timer.start()
         self.render_history_save_status()
@@ -1425,37 +1119,7 @@ class MainWindow(QMainWindow):
 
     def show_history(self, calculations: list[dict]) -> None:
         self.history_records = calculations
-
-        self.tableHistory.setSortingEnabled(False)
-        self.tableHistory.setRowCount(len(calculations))
-
-        for row, calculation in enumerate(calculations):
-            algorithm_key = calculation["algorithm"]
-            algorithm = self.localized_text(algorithm_key) if algorithm_key in ("kruskal", "prim") else algorithm_key
-            mode_key = calculation["run_mode"]
-            mode = self.localized_text(f"history_mode_{mode_key}") if mode_key in ("build", "step") else mode_key
-
-            values = [
-                calculation["id"],
-                calculation["created_at"].strftime("%d.%m.%Y %H:%M:%S"),
-                algorithm,
-                mode,
-                calculation["vertex_count"],
-                calculation["edge_count"],
-                f'{calculation["total_weight"]:.2f}',
-                f'{calculation["duration_ms"]:.4f}'
-            ]
-            sort_keys = {0: calculation["id"], 1: calculation["created_at"],
-                         4: calculation["vertex_count"], 5: calculation["edge_count"],
-                         6: calculation["total_weight"], 7: calculation["duration_ms"]}
-
-            for column, value in enumerate(values):
-                item = SortableTableItem(str(value))
-                if column in sort_keys:
-                    item.setData(Qt.ItemDataRole.UserRole, sort_keys[column])
-                self.tableHistory.setItem(row, column, item)
-
-        self.tableHistory.setSortingEnabled(True)
+        show_calculations(self.tableHistory, calculations, self.language)
         self.statusBar().showMessage(self.localized_text("history_loaded_count", count=len(calculations)))
 
     def history_load_failed(self) -> None:
@@ -1470,11 +1134,9 @@ class MainWindow(QMainWindow):
         if self.calculation_loader is not None or self._deferred_calculation is not None or self._shutdown_deadline is not None:
             return
 
-        item = self.tableHistory.item(row, 0)
-        if item is None:
+        calculation_id = calculation_id_at(self.tableHistory, row)
+        if calculation_id is None:
             return
-
-        calculation_id = item.data(Qt.ItemDataRole.UserRole)
 
         self.calculation_loader = CalculationDetailsLoader(calculation_id, self)
         self.calculation_loader.loaded.connect(self.restore_history_calculation)
@@ -1503,7 +1165,7 @@ class MainWindow(QMainWindow):
 
         try:
             new_graph, positions, result = decode_calculation(data)
-            self.validate_graph_positions(positions)
+            self.document.geometry.validate(positions)
         except GraphError as error:
             QMessageBox.warning(self, self.localized_text("history_open_error"), self.localized_error(error))
             return
@@ -1516,38 +1178,12 @@ class MainWindow(QMainWindow):
         if not self.confirm_document_change("load_graph_title", "replace_graph_prompt"):
             return
 
-        self.save_undo(restore_file_path=True)
-        self.invalidate_mst()
-        self.pending_vertex = None
-        self.current_file_path = None
-
-        self.graph = new_graph
-        self.graph_scene.clear_graph()
-        self.graphView.resetTransform()
-
-        for vertex_id, (x, y) in sorted(positions.items()):
-            self.graph_scene.add_vertex(vertex_id, QPointF(x, y))
-
-        for edge in self.graph.edges:
-            self.graph_scene.add_edge(edge.start, edge.end, edge.weight)
-
-        self._clean_state = self.graph_state()
+        self.replace_document(new_graph, positions)
         self.comboAlgorithm.blockSignals(True)
         self.comboAlgorithm.setCurrentIndex(0 if data["algorithm"] == "kruskal" else 1)
         self.comboAlgorithm.blockSignals(False)
 
-        self.last_result = result
-        self.execution_time_ms = data["duration_ms"]
-        self.btnShowOriginalGraph.setEnabled(True)
-
-        if data["run_mode"] == "step":
-            self.step_index = 0
-            self.update_step_view()
-        else:
-            self.step_index = None
-            self.graph_scene.show_mst(result.edges)
-            self.progressSteps.setVisible(False)
-            self.update_result_labels()
+        self.playback.set_result(result, data["duration_ms"], data["run_mode"] == "step")
 
         self.refresh_tables()
         self.tabGraphEditor.setCurrentWidget(self.tabCanvas)
@@ -1581,41 +1217,6 @@ class MainWindow(QMainWindow):
         self.events_loader = None
 
     def render_event_logs(self) -> None:
-        selected_level = self.comboEventLevel.currentData()
-
-        if selected_level is None:
-            events = self.events_records
-        else:
-            events = [event for event in self.events_records if event["level"] == selected_level]
-
-        self.tableEvents.setSortingEnabled(False)
-        self.tableEvents.setRowCount(len(events))
-
-        for row, event in enumerate(events):
-            date = event["created_at"].strftime("%d.%m.%Y %H:%M:%S")
-            values = [
-                event["id"],
-                date,
-                event["level"],
-                event["source"],
-                event["event_code"],
-                event["message"],
-                event.get("calculation_id") or ""
-            ]
-
-            for column, value in enumerate(values):
-                item = SortableTableItem(str(value))
-                if column == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, event["id"])
-                elif column == 1:
-                    item.setData(Qt.ItemDataRole.UserRole, event["created_at"])
-                elif column == 6:
-                    item.setData(Qt.ItemDataRole.UserRole, event.get("calculation_id") or 0)
-                self.tableEvents.setItem(row, column, item)
-
-                if column == 5 and event.get("details"):
-                    item.setToolTip(json.dumps(event["details"], ensure_ascii=False, indent=2, default=str))
-
-        self.tableEvents.setSortingEnabled(True)
+        show_events(self.tableEvents, self.events_records, self.comboEventLevel.currentData())
 
 

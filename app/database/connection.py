@@ -19,7 +19,6 @@ class TimedConnection(psycopg.Connection):
         try:
             return super().wait(gen, interval=interval, timeout=remaining)
         except psycopg.OperationalError:
-            # A timed-out connection may still have a command in progress.
             self.close()
             raise
 

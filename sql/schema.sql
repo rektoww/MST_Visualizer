@@ -25,8 +25,6 @@ CREATE TABLE IF NOT EXISTS event_logs (
     calculation_id BIGINT REFERENCES calculations(id) ON DELETE SET NULL
 );
 
--- Apply the same constraints to fresh installations and existing volumes.
--- Existing invalid rows are preserved. NOT VALID still checks new writes.
 DO $$
 DECLARE
     rule record;

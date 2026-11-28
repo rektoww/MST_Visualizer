@@ -23,8 +23,8 @@ def save_graph(graph: Graph, positions: dict[int, tuple[float, float]], path: st
         ) as file:
             temporary_path = Path(file.name)
             json.dump(data, file, ensure_ascii=False, indent=4, allow_nan=False)
-            file.flush()
-            os.fsync(file.fileno())
+            file.flush() # передаю данные из буфера питон операционной системе - питон может накапливать данные в памяти
+            os.fsync(file.fileno()) # просим систему синхноризовать записанные данные файла с устройством хранения
 
         os.replace(temporary_path, path)
         temporary_path = None

@@ -11,7 +11,6 @@ def is_number(value) -> bool:
     except OverflowError:
         return False
 
-
 def check_total_weight(weight: float) -> None:
     if not isfinite(weight):
         raise GraphError("Итоговый вес выходит за числовой диапазон", code="mst_weight_overflow")

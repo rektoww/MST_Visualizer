@@ -9,7 +9,7 @@ from app.core.graph_storage import graph_to_dict, edge_to_dict
 from app.core.algorithms.kruskal import kruskal
 from app.core.algorithms.prim import prim
 from app.core.exceptions import GraphError
-from app.database.calculations import decode_calculation
+from app.core.calculation_storage import calculation_to_dict, decode_calculation
 
 
 @pytest.fixture
@@ -103,6 +103,20 @@ def test_mst_result_serialization(sample_graph):
     assert restored["total_weight"] == pytest.approx(6.0)
     assert len(restored["result_edges"]) == 3
     assert len([step for step in restored["steps"] if step["accepted"]]) == 3
+
+
+@pytest.mark.parametrize("algorithm", ["kruskal", "prim"])
+@pytest.mark.parametrize("run_mode", ["build", "step"])
+def test_calculation_payload_round_trip_uses_actual_serializer(sample_graph, algorithm, run_mode):
+    graph, positions = sample_graph
+    result = (kruskal if algorithm == "kruskal" else prim)(graph)
+    payload = calculation_to_dict(graph, positions, result, algorithm, run_mode, 0.125)
+    record = dict(json.loads(json.dumps(payload, allow_nan=False)), id=1)
+    restored, restored_positions, restored_result = decode_calculation(record)
+    assert restored.vertices == graph.vertices
+    assert restored.edges == graph.edges
+    assert restored_positions == positions
+    assert restored_result == result
 
 
 @pytest.fixture

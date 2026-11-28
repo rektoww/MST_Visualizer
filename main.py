@@ -17,7 +17,6 @@ def main():
 
 
 def run_application(shutdown_requested) -> int:
-    # Install the process handlers before loading Qt and the database driver.
     from PyQt6.QtCore import QTimer
     from PyQt6.QtWidgets import QApplication
 

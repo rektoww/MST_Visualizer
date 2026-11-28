@@ -99,7 +99,6 @@ if [ "$failed" -eq 1 ]; then
     exit 1
 fi
 if [ "$stopping" -eq 1 ] && [ "$status" -eq 143 ]; then
-    # Python may receive SIGTERM before entering its application code.
     exit 0
 fi
 exit "$status"

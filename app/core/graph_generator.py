@@ -1,13 +1,13 @@
-
 from math import isfinite
 from random import choice, random, shuffle
 
 from app.core.graph import Graph, is_number
 from app.core.exceptions import GraphError
 
+"""Генерация связного графа"""
+
 
 def generate_random_graph(vertex_count: int, edge_count: int, min_weight: float, max_weight: float) -> Graph:
-    """Generate a connected graph, rounding weights to cents within the given interval."""
     if type(vertex_count) is not int or not 2 <= vertex_count <= 30:
         raise GraphError("Количество вершин должно быть от 2 до 30", code="generate_vertex_count")
 
@@ -24,7 +24,10 @@ def generate_random_graph(vertex_count: int, edge_count: int, min_weight: float,
 
     def sample_weight() -> float:
         fraction = random()
-        weight = lower + span * fraction if isfinite(span) else lower * (1 - fraction) + upper * fraction
+        if isfinite(span):
+            weight = lower + span * fraction
+        else:
+            weight = lower * (1 - fraction) + upper * fraction
         return min(upper, max(lower, round(weight, 2)))
 
     graph = Graph()
