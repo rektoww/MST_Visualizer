@@ -365,7 +365,23 @@
        </widget>
       </item>
       <item row="0" column="1">
-       <widget class="QGroupBox" name="controlPanel">
+       <widget class="QScrollArea" name="controlScrollArea">
+        <property name="sizePolicy">
+         <sizepolicy hsizetype="Preferred" vsizetype="Expanding">
+          <horstretch>0</horstretch>
+          <verstretch>0</verstretch>
+         </sizepolicy>
+        </property>
+        <property name="minimumWidth">
+         <number>276</number>
+        </property>
+        <property name="frameShape">
+         <enum>QFrame::Shape::NoFrame</enum>
+        </property>
+        <property name="widgetResizable">
+         <bool>true</bool>
+        </property>
+        <widget class="QGroupBox" name="controlPanel">
         <property name="minimumSize">
          <size>
           <width>260</width>
@@ -565,6 +581,7 @@
           </spacer>
          </item>
         </layout>
+        </widget>
        </widget>
       </item>
      </layout>

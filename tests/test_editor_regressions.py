@@ -5,9 +5,9 @@ from threading import Event
 from types import SimpleNamespace
 
 import pytest
-from PyQt6.QtCore import QCoreApplication, QEvent, QPointF, Qt
+from PyQt6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, Qt
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QDialog, QLineEdit
+from PyQt6.QtWidgets import QApplication, QDialog, QLineEdit, QSizePolicy
 
 import app.views.main_window as ui
 from app.core.graph_storage import load_graph
@@ -47,6 +47,49 @@ def add_edge(window, weight=1.23456789):
     window.add_vertex_at(QPointF(220, 100))
     window.document.add_edge(1, 2, weight)
     window.rebuild_scene()
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_control_panel_scrolls_without_compressing_controls(window, qt_app, theme):
+    window.apply_theme(theme)
+    window.configure_control_sizes()
+    window.show()
+    window.resize(950, 700)
+    qt_app.processEvents()
+    assert window.controlScrollArea.verticalScrollBar().maximum() == 0
+
+    window.resize(950, 450)
+    qt_app.processEvents()
+    scroll = window.controlScrollArea
+    assert scroll.verticalScrollBar().maximum() > 0
+    assert scroll.horizontalScrollBar().maximum() == 0
+
+    controls = (
+        window.comboAlgorithm, window.comboPlaybackSpeed,
+        window.btnBuildMst, window.btnShowOriginalGraph,
+        window.btnGenerateGraph, window.btnClearCanvas,
+        window.btnStepMode, window.btnPreviousStep,
+        window.btnNextStep, window.btnPlayPause,
+    )
+    for control in controls:
+        assert control.height() >= control.minimumHeight()
+        assert control.sizePolicy().verticalPolicy() == QSizePolicy.Policy.Fixed
+
+    window.progressSteps.setVisible(True)
+    window.resize_control_panel()
+    qt_app.processEvents()
+    assert window.groupStepControls.height() >= window.groupStepControls.minimumSizeHint().height()
+    assert window.progressSteps.height() >= window.progressSteps.minimumHeight()
+
+    scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
+    qt_app.processEvents()
+    bottom = window.labelExecutionTime.mapTo(scroll.viewport(), QPoint(0, window.labelExecutionTime.height()))
+    assert bottom.y() <= scroll.viewport().height()
+
+    window.progressSteps.setVisible(False)
+    window.resize_control_panel()
+    qt_app.processEvents()
+    assert window.groupStepControls.height() >= window.groupStepControls.minimumSizeHint().height()
 
 
 @pytest.mark.parametrize("position", [(5, 5), (0, 0), (1200, 900)])

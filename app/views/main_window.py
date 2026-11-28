@@ -5,7 +5,7 @@ from pathlib import Path
 from PyQt6 import uic
 from PyQt6.QtWidgets import (
     QApplication, QDialog, QFileDialog, QGraphicsView, QInputDialog, QLabel,
-    QMainWindow, QMenu, QMessageBox, QTableWidgetItem,
+    QMainWindow, QMenu, QMessageBox, QSizePolicy, QTableWidgetItem,
 )
 from PyQt6.QtCore import Qt, QPointF, QEvent, QTimer, QPoint, QSettings
 from PyQt6.QtGui import QShortcut, QKeySequence
@@ -175,7 +175,31 @@ class MainWindow(QMainWindow):
 
         # Применение локализации
         self.update_language()
+        self.configure_control_sizes()
         self.statusBar().showMessage(translate("ready", self.language))
+
+    def configure_control_sizes(self) -> None:
+        controls = (
+            self.comboAlgorithm, self.comboPlaybackSpeed,
+            self.btnBuildMst, self.btnShowOriginalGraph, self.btnGenerateGraph,
+            self.btnClearCanvas, self.btnStepMode, self.btnPreviousStep,
+            self.btnNextStep, self.btnPlayPause,
+        )
+        for control in controls:
+            control.setMinimumHeight(max(36, control.sizeHint().height()))
+            control.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        self.progressSteps.setMinimumHeight(max(22, self.progressSteps.sizeHint().height()))
+        self.progressSteps.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.groupStepControls.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        self.resize_control_panel()
+
+    def resize_control_panel(self) -> None:
+        self.groupStepControls.layout().invalidate()
+        self.groupStepControls.layout().activate()
+        self.controlPanel.layout().invalidate()
+        self.controlPanel.layout().activate()
+        self.controlPanel.setMinimumHeight(self.controlPanel.minimumSizeHint().height())
 
     def localized_text(self, key: str, **values) -> str:
         return translate(key, self.language).format(**values)
@@ -460,6 +484,7 @@ class MainWindow(QMainWindow):
             self.btnNextStep.setEnabled(False)
             self.btnPlayPause.setEnabled(False)
             self.progressSteps.setVisible(False)
+            self.resize_control_panel()
             if result is None:
                 self.graph_scene.show_original_graph()
             else:
@@ -474,6 +499,7 @@ class MainWindow(QMainWindow):
         steps = self.playback.result.steps
         self.graph_scene.show_algorithm_step(steps, self.playback.step_index, preview)
         self.progressSteps.setVisible(bool(steps))
+        self.resize_control_panel()
         self.progressSteps.setRange(0, len(steps))
         self.progressSteps.setValue(self.playback.step_index)
         self.progressSteps.setFormat(translate("step_progress", self.language))
